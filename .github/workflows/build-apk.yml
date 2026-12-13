@@ -42,6 +42,10 @@ jobs:
 
       - name: Build and sign APK
         run: |
+          mkdir -p app/src/main/res/mipmap-hdpi
+          if [ ! -f app/src/main/res/mipmap-hdpi/ic_launcher.png ]; then
+            python3 -c "import zlib, struct; w, h = 48, 48; raw = b''.join(b'\x00' + b'\xe7\xce\x8a\xff'*w for _ in range(h)); png = b'\x89PNG\r\n\x1a\n' + b''.join(struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff) for t, d in [(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)), (b'IDAT', zlib.compress(raw)), (b'IEND', b'')]); open('app/src/main/res/mipmap-hdpi/ic_launcher.png', 'wb').write(png)"
+          fi
           chmod +x build.sh
           ./build.sh
 
