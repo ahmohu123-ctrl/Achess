@@ -39,7 +39,12 @@ public class MainActivity extends Activity {
     public class WebBridge {
         @JavascriptInterface
         public void startScreenShare() {
-            runOnUiThread(() -> requestOverlayAndProjection());
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    requestOverlayAndProjection();
+                }
+            });
         }
     }
 
