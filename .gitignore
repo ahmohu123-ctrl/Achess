@@ -1,0 +1,8 @@
+build/
+debug.keystore
+*.apk
+*.aab
+*.keystore
+*.log
+.DS_Store
+__pycache__/
