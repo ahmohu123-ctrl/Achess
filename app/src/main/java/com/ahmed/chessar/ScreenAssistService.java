@@ -129,12 +129,22 @@ public class ScreenAssistService extends Service {
         Button btnScan = new Button(this);
         btnScan.setText("اقرأ الشاشة");
         btnScan.setTextSize(12f);
-        btnScan.setOnClickListener(v -> captureAndAnalyze());
+        btnScan.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                captureAndAnalyze();
+            }
+        });
 
         Button btnClose = new Button(this);
         btnClose.setText("إغلاق");
         btnClose.setTextSize(12f);
-        btnClose.setOnClickListener(v -> stopSelf());
+        btnClose.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopSelf();
+            }
+        });
 
         btnRow.addView(btnScan);
         btnRow.addView(btnClose);
@@ -187,33 +197,36 @@ public class ScreenAssistService extends Service {
             return;
         }
         statusText.setText("جاري التقاط الشاشة...");
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            Image image = null;
-            try {
-                image = imageReader.acquireLatestImage();
-                if (image == null) {
-                    statusText.setText("حرك الشاشة وجرّب تاني");
-                    return;
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                Image image = null;
+                try {
+                    image = imageReader.acquireLatestImage();
+                    if (image == null) {
+                        statusText.setText("حرك الشاشة وجرّب تاني");
+                        return;
+                    }
+                    Image.Plane[] planes = image.getPlanes();
+                    ByteBuffer buffer = planes[0].getBuffer();
+                    int pixelStride = planes[0].getPixelStride();
+                    int rowStride = planes[0].getRowStride();
+                    int rowPadding = rowStride - pixelStride * screenWidth;
+
+                    Bitmap bitmap = Bitmap.createBitmap(
+                        screenWidth + rowPadding / pixelStride,
+                        screenHeight,
+                        Bitmap.Config.ARGB_8888
+                    );
+                    bitmap.copyPixelsFromBuffer(buffer);
+
+                    statusText.setText("تم التقاط الشاشة (" + bitmap.getWidth() + "x" + bitmap.getHeight() + ")");
+                    bitmap.recycle();
+                } catch (Exception e) {
+                    statusText.setText("خطأ: " + e.getMessage());
+                } finally {
+                    if (image != null) image.close();
                 }
-                Image.Plane[] planes = image.getPlanes();
-                ByteBuffer buffer = planes[0].getBuffer();
-                int pixelStride = planes[0].getPixelStride();
-                int rowStride = planes[0].getRowStride();
-                int rowPadding = rowStride - pixelStride * screenWidth;
-
-                Bitmap bitmap = Bitmap.createBitmap(
-                    screenWidth + rowPadding / pixelStride,
-                    screenHeight,
-                    Bitmap.Config.ARGB_8888
-                );
-                bitmap.copyPixelsFromBuffer(buffer);
-
-                statusText.setText("تم التقاط الشاشة (" + bitmap.getWidth() + "x" + bitmap.getHeight() + ")");
-                bitmap.recycle();
-            } catch (Exception e) {
-                statusText.setText("خطأ: " + e.getMessage());
-            } finally {
-                if (image != null) image.close();
             }
         }, 120);
     }
