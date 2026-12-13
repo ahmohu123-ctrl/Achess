@@ -21,11 +21,12 @@ jobs:
 
       - name: Install Android SDK & Build-Tools
         run: |
-          set -e
+          set -euo pipefail
           SDK_ROOT="/usr/local/lib/android/sdk"
           sudo mkdir -p "$SDK_ROOT/cmdline-tools"
           curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o cmdline-tools.zip
           unzip -q cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+          rm -rf "$SDK_ROOT/cmdline-tools/latest"
           sudo mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
           yes | sudo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
@@ -40,10 +41,66 @@ jobs:
           sudo ln -sf "$JAVA_HOME" "$SDK_ROOT/jdk-17.0.21.1+2"
           sudo ln -sfn "$SDK_ROOT/platforms/android-35" "$SDK_ROOT/android-35"
 
-      - name: Ensure missing files & build APK
+      - name: Prepare project files & build APK
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p app/src/main/res/values app/src/main/res/mipmap-hdpi app/src/main/assets app/src/main/java/com/ahmed/chessar
+
+          cat << 'EOF' > build.sh
+#!/bin/bash
+set -euo pipefail
+SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+export JAVA_HOME="${JAVA_HOME:-$SDK/jdk-17.0.21.1+2}"
+export PATH="$JAVA_HOME/bin:$PATH"
+BT="$SDK/android-14"
+PLATFORM="$SDK/android-35/android.jar"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+SRC="$ROOT/app/src/main"
+OUT="$ROOT/build"
+
+rm -rf "$OUT"
+mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
+
+echo "[1/7] aapt2 compile resources"
+"$BT/aapt2" compile --dir "$SRC/res" -o "$OUT/res.zip"
+
+echo "[2/7] aapt2 link"
+"$BT/aapt2" link -o "$OUT/app-unsigned.apk" \
+  -I "$PLATFORM" \
+  --manifest "$SRC/AndroidManifest.xml" \
+  "$OUT/res.zip" \
+  --java "$OUT/gen" \
+  -A "$SRC/assets" \
+  --min-sdk-version 21 --target-sdk-version 34 \
+  --version-code "${VERSION_CODE:-1}" --version-name "${VERSION_NAME:-1.0}"
+
+echo "[3/7] javac"
+find "$SRC/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
+javac -nowarn -source 8 -target 8 -Xlint:-options -bootclasspath "$PLATFORM" -d "$OUT/classes" @"$OUT/sources.txt"
+
+echo "[4/7] d8"
+find "$OUT/classes" -name '*.class' > "$OUT/classes.txt"
+"$BT/d8" --lib "$PLATFORM" --min-api 21 --output "$OUT/dex" @"$OUT/classes.txt"
+
+echo "[5/7] add dex"
+cp "$OUT/app-unsigned.apk" "$OUT/app-withdex.apk"
+(cd "$OUT/dex" && zip -q -X "$OUT/app-withdex.apk" classes.dex)
+
+echo "[6/7] zipalign"
+"$BT/zipalign" -f -p 4 "$OUT/app-withdex.apk" "$OUT/app-aligned.apk"
+
+echo "[7/7] sign"
+KS="$ROOT/debug.keystore"
+if [ ! -f "$KS" ]; then
+  keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias androiddebugkey \
+    -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+fi
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+  --ks-key-alias androiddebugkey --min-sdk-version 21 \
+  --out "$ROOT/chess-ar.apk" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify --print-certs "$ROOT/chess-ar.apk" | head -5
+ls -la "$ROOT/chess-ar.apk"
+EOF
 
           if [ ! -s app/src/main/res/values/strings.xml ]; then
             cat << 'EOF' > app/src/main/res/values/strings.xml
@@ -96,8 +153,7 @@ EOF
 EOF
           fi
 
-          if [ ! -s app/src/main/AndroidManifest.xml ]; then
-            cat << 'EOF' > app/src/main/AndroidManifest.xml
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ahmed.chessar"
@@ -125,3 +181,348 @@ EOF
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".ScreenAssistService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>
+EOF
+
+          cat << 'EOF' > app/src/main/java/com/ahmed/chessar/MainActivity.java
+package com.ahmed.chessar;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.widget.Toast;
+
+public class MainActivity extends Activity {
+    private static final int REQ_OVERLAY = 1001;
+    private static final int REQ_MEDIA_PROJECTION = 1002;
+
+    private WebView web;
+    private MediaProjectionManager projectionManager;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        projectionManager = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(true);
+
+        web.addJavascriptInterface(new WebBridge(), "AndroidBridge");
+        web.loadUrl("file:///android_asset/index.html");
+        setContentView(web);
+    }
+
+    public class WebBridge {
+        @JavascriptInterface
+        public void startScreenShare() {
+            runOnUiThread(() -> requestOverlayAndProjection());
+        }
+    }
+
+    private void requestOverlayAndProjection() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "اسمح للتطبيق بالظهور فوق التطبيقات الأخرى أولاً", Toast.LENGTH_LONG).show();
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName())
+            );
+            startActivityForResult(intent, REQ_OVERLAY);
+            return;
+        }
+        startActivityForResult(projectionManager.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OVERLAY) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                startActivityForResult(projectionManager.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
+            } else {
+                Toast.makeText(this, "لم يتم منح إذن الظهور فوق التطبيقات", Toast.LENGTH_SHORT).show();
+            }
+        } else if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) {
+                Intent serviceIntent = new Intent(this, ScreenAssistService.class);
+                serviceIntent.putExtra("resultCode", resultCode);
+                serviceIntent.putExtra("data", data);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent);
+                } else {
+                    startService(serviceIntent);
+                }
+                Toast.makeText(this, "تم تفعيل مساعد الشاشة العائم", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "تم إلغاء مشاركة الشاشة", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+}
+EOF
+
+          cat << 'EOF' > app/src/main/java/com/ahmed/chessar/ScreenAssistService.java
+package com.ahmed.chessar;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.nio.ByteBuffer;
+
+public class ScreenAssistService extends Service {
+    private static final String CHANNEL_ID = "chess_screen_assist";
+    private WindowManager windowManager;
+    private LinearLayout floatingView;
+    private TextView statusText;
+
+    private MediaProjection mediaProjection;
+    private VirtualDisplay virtualDisplay;
+    private ImageReader imageReader;
+    private int screenWidth;
+    private int screenHeight;
+    private int screenDensity;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        startForegroundNotification();
+        setupOverlayWindow();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.hasExtra("data")) {
+            int resultCode = intent.getIntExtra("resultCode", -1);
+            Intent data = intent.getParcelableExtra("data");
+            MediaProjectionManager mgr = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            if (mgr != null && data != null) {
+                mediaProjection = mgr.getMediaProjection(resultCode, data);
+                setupVirtualDisplay();
+            }
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startForegroundNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "مساعد الشطرنج على الشاشة",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.createNotificationChannel(channel);
+
+            Notification notification = new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("مساعد الشطرنج نشط")
+                .setContentText("جاهز لقراءة الرقعة فوق التطبيقات")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build();
+            startForeground(1, notification);
+        }
+    }
+
+    private void setupVirtualDisplay() {
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        screenWidth = metrics.widthPixels;
+        screenHeight = metrics.heightPixels;
+        screenDensity = metrics.densityDpi;
+
+        imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2);
+        virtualDisplay = mediaProjection.createVirtualDisplay(
+            "ChessScreenCapture",
+            screenWidth,
+            screenHeight,
+            screenDensity,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader.getSurface(),
+            null,
+            null
+        );
+    }
+
+    private void setupOverlayWindow() {
+        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+
+        floatingView = new LinearLayout(this);
+        floatingView.setOrientation(LinearLayout.VERTICAL);
+        floatingView.setPadding(24, 18, 24, 18);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#E610161B"));
+        bg.setCornerRadius(28f);
+        bg.setStroke(2, Color.parseColor("#E7CE8A"));
+        floatingView.setBackground(bg);
+
+        statusText = new TextView(this);
+        statusText.setText("♟ مساعد الشطرنج جاهز");
+        statusText.setTextColor(Color.parseColor("#E7CE8A"));
+        statusText.setTextSize(13f);
+        floatingView.addView(statusText);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, 12, 0, 0);
+
+        Button btnScan = new Button(this);
+        btnScan.setText("اقرأ الشاشة");
+        btnScan.setTextSize(12f);
+        btnScan.setOnClickListener(v -> captureAndAnalyze());
+
+        Button btnClose = new Button(this);
+        btnClose.setText("إغلاق");
+        btnClose.setTextSize(12f);
+        btnClose.setOnClickListener(v -> stopSelf());
+
+        btnRow.addView(btnScan);
+        btnRow.addView(btnClose);
+        floatingView.addView(btnRow);
+
+        int layoutFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            : WindowManager.LayoutParams.TYPE_PHONE;
+
+        final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutFlag,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = 40;
+        params.y = 180;
+
+        floatingView.setOnTouchListener(new View.OnTouchListener() {
+            private int initialX, initialY;
+            private float initialTouchX, initialTouchY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initialX = params.x;
+                        initialY = params.y;
+                        initialTouchX = event.getRawX();
+                        initialTouchY = event.getRawY();
+                        return false;
+                    case MotionEvent.ACTION_MOVE:
+                        params.x = initialX + (int) (event.getRawX() - initialTouchX);
+                        params.y = initialY + (int) (event.getRawY() - initialTouchY);
+                        windowManager.updateViewLayout(floatingView, params);
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        windowManager.addView(floatingView, params);
+    }
+
+    private void captureAndAnalyze() {
+        if (imageReader == null) {
+            statusText.setText("لم يتم تهيئة التقاط الشاشة");
+            return;
+        }
+        statusText.setText("جاري التقاط الشاشة...");
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            Image image = null;
+            try {
+                image = imageReader.acquireLatestImage();
+                if (image == null) {
+                    statusText.setText("حرك الشاشة وجرّب تاني");
+                    return;
+                }
+                Image.Plane[] planes = image.getPlanes();
+                ByteBuffer buffer = planes[0].getBuffer();
+                int pixelStride = planes[0].getPixelStride();
+                int rowStride = planes[0].getRowStride();
+                int rowPadding = rowStride - pixelStride * screenWidth;
+
+                Bitmap bitmap = Bitmap.createBitmap(
+                    screenWidth + rowPadding / pixelStride,
+                    screenHeight,
+                    Bitmap.Config.ARGB_8888
+                );
+                bitmap.copyPixelsFromBuffer(buffer);
+
+                statusText.setText("تم التقاط الشاشة (" + bitmap.getWidth() + "x" + bitmap.getHeight() + ")");
+                bitmap.recycle();
+            } catch (Exception e) {
+                statusText.setText("خطأ: " + e.getMessage());
+            } finally {
+                if (image != null) image.close();
+            }
+        }, 120);
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        if (floatingView != null && windowManager != null) windowManager.removeView(floatingView);
+        if (virtualDisplay != null) virtualDisplay.release();
+        if (mediaProjection != null) mediaProjection.stop();
+        if (imageReader != null) imageReader.close();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}
+EOF
+
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chess-ar-apk
+          path: chess-ar.apk
