@@ -21,14 +21,14 @@ jobs:
 
       - name: Install Android SDK & Build-Tools
         run: |
-          set -euo pipefail
+          set -e
           SDK="/usr/local/lib/android/sdk"
           sudo mkdir -p "$SDK/cmdline-tools" "$SDK/android-14"
           curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o cmdline-tools.zip
           unzip -q cmdline-tools.zip -d "$SDK/cmdline-tools"
-          rm -rf "$SDK/cmdline-tools/latest"
+          sudo rm -rf "$SDK/cmdline-tools/latest"
           sudo mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
-          yes | sudo "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "platforms;android-35" "build-tools;34.0.0"
+          (yes || true) | sudo "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "platforms;android-35" "build-tools;34.0.0"
           sudo ln -sf "$SDK/build-tools/34.0.0/aapt2" "$SDK/android-14/aapt2"
           sudo ln -sf "$SDK/build-tools/34.0.0/d8" "$SDK/android-14/d8"
           sudo ln -sf "$SDK/build-tools/34.0.0/zipalign" "$SDK/android-14/zipalign"
@@ -38,7 +38,7 @@ jobs:
 
       - name: Fix missing resources and build
         run: |
-          set -euo pipefail
+          set -e
           mkdir -p app/src/main/res/values app/src/main/res/mipmap-hdpi app/src/main/assets
           [ -s app/src/main/res/values/strings.xml ] || printf '%s\n' '<?xml version="1.0" encoding="utf-8"?><resources><string name="app_name">شطرنج</string></resources>' > app/src/main/res/values/strings.xml
           [ -s app/src/main/res/values/styles.xml ] || printf '%s\n' '<?xml version="1.0" encoding="utf-8"?><resources><style name="AppTheme" parent="android:Theme.Material.NoActionBar"><item name="android:windowBackground">#101418</item></style></resources>' > app/src/main/res/values/styles.xml
